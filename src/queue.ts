@@ -87,6 +87,12 @@ export type CancelToken = { readonly aborted: boolean };
 export type Unsubscribe = () => void;
 
 /**
+ * Told that the queue moved, with the rows as they now stand. What a badge
+ * counting unsent changes, and a "did not sync" list, are redrawn from.
+ */
+export type ChangeListener = (operations: readonly Operation[]) => void;
+
+/**
  * A source of connectivity events: hand it a listener, get back the way to stop
  * listening. `NetInfo.addEventListener` is one of these once its state object
  * is reduced to a boolean.
@@ -178,6 +184,10 @@ export class OfflineQueue {
   #token: { aborted: boolean } | undefined;
   #running = false;
   #again = false;
+  #listeners: ChangeListener[] = [];
+  /** Bumped by every change to the rows, and compared against what was told. */
+  #revision = 0;
+  #notified = 0;
 
   constructor(options: QueueOptions) {
     this.#options = {
@@ -214,6 +224,29 @@ export class OfflineQueue {
   }
 
   /**
+   * Hear about every change to the rows, so a screen can show them.
+   *
+   * Nothing else announces itself: a row goes on the wire, an outcome is
+   * recorded, a backoff is set, a queue is read off the device — all of it
+   * while the screen displaying the queue does nothing at all. The listener is
+   * called once per change with the rows as they then stand, and not at all
+   * for a flush that moved nothing, because that is not news.
+   *
+   * The array is replaced rather than edited, so comparing identities is enough
+   * to know something changed. The call happens as the change is recorded,
+   * before its write to storage has landed, because the queue in memory is what
+   * the screen is showing and a write that failed still travels to whoever
+   * asked for it. It also happens in the middle of a flush, so a listener
+   * belongs to the screen rather than calling back into the queue.
+   */
+  subscribe(listener: ChangeListener): Unsubscribe {
+    this.#listeners.push(listener);
+    return () => {
+      this.#listeners = this.#listeners.filter((waiting) => waiting !== listener);
+    };
+  }
+
+  /**
    * Read what survived the app being killed, and reclaim what it interrupted.
    *
    * A read that failed is not knowledge that the device holds nothing, so the
@@ -237,9 +270,15 @@ export class OfflineQueue {
   }
 
   async #read(): Promise<void> {
-    this.#operations = await this.#options.storage.load();
+    const stored = await this.#options.storage.load();
+    this.#operations = stored;
+    // An empty device holds what the queue already held, and is not a change.
+    if (stored.length > 0) this.#revision++;
     this.#loaded = true;
     await this.recover();
+    // A read that reclaimed nothing wrote nothing, and the rows it found are
+    // still the first thing a watching screen has to be told.
+    this.#notify();
   }
 
   /**
@@ -303,7 +342,10 @@ export class OfflineQueue {
       attempts: 0,
       state: "pending",
     };
-    this.#operations.push(operation as Operation);
+    // A new array rather than a push, so an identity check tells a screen that
+    // something changed.
+    this.#operations = [...this.#operations, operation as Operation];
+    this.#revision++;
     await this.#persist();
     return operation;
   }
@@ -481,14 +523,22 @@ export class OfflineQueue {
   /** Drop a parked operation, e.g. after the user acknowledges it. */
   async discard(id: string): Promise<void> {
     await this.load();
-    this.#operations = this.#operations.filter((operation) => operation.id !== id);
+    const remaining = this.#operations.filter((operation) => operation.id !== id);
+    if (remaining.length !== this.#operations.length) {
+      this.#operations = remaining;
+      this.#revision++;
+    }
     await this.#persist();
   }
 
   /** Forget accepted operations. Nothing else is removed. */
   async prune(): Promise<void> {
     await this.load();
-    this.#operations = this.#operations.filter((operation) => operation.state !== "done");
+    const remaining = this.#operations.filter((operation) => operation.state !== "done");
+    if (remaining.length !== this.#operations.length) {
+      this.#operations = remaining;
+      this.#revision++;
+    }
     await this.#persist();
   }
 
@@ -662,8 +712,10 @@ export class OfflineQueue {
   }
 
   #replace(id: string, changes: Partial<Operation>): void {
+    let found = false;
     this.#operations = this.#operations.map((operation): Operation => {
       if (operation.id !== id) return operation;
+      found = true;
       const next = { ...operation, ...changes };
       // A key set to undefined is still a key once stored: a surviving
       // `startedAt` would claim a lease and a surviving `nextAttemptAt` a
@@ -674,6 +726,7 @@ export class OfflineQueue {
       }
       return next;
     });
+    if (found) this.#revision++;
   }
 
   /**
@@ -685,10 +738,34 @@ export class OfflineQueue {
    * takes the queue as it is when its turn comes.
    */
   #persist(): Promise<void> {
+    this.#notify();
     const written = this.#writing.then(() => this.#options.storage.save(this.#operations));
     // The caller still hears about a failed write; the next one is not held
     // behind a rejection it cannot do anything about.
     this.#writing = written.catch(() => {});
     return written;
+  }
+
+  /**
+   * Tell the listeners, once per change.
+   *
+   * A flush ends in a write whether or not it moved anything, and a screen
+   * redrawn for a flush that did nothing is noise, so what was last told is
+   * remembered rather than the calls being counted. It is remembered before the
+   * listeners run, so one of them that touches the queue is not a loop.
+   */
+  #notify(): void {
+    if (this.#revision === this.#notified) return;
+    this.#notified = this.#revision;
+    const operations = this.#operations;
+    for (const listener of [...this.#listeners]) {
+      try {
+        listener(operations);
+      } catch {
+        // A screen that throws is the app's own business, and not a reason for a
+        // change already recorded to fail or for the next listener to go
+        // uncalled.
+      }
+    }
   }
 }

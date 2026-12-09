@@ -6,6 +6,7 @@
 export {
   OfflineQueue,
   type CancelToken,
+  type ChangeListener,
   type Connectivity,
   type FlushOptions,
   type FlushReport,
