@@ -224,6 +224,45 @@ export class OfflineQueue {
   }
 
   /**
+   * The moment the queue stops waiting: the earliest time a flush would have
+   * something new to try, and `undefined` when nothing is outstanding.
+   *
+   * Nothing in here makes time pass — a backoff is a stored time and the next
+   * flush comes from the platform — so an app that wants to be woken for a
+   * waiting change, or to tell the user when the next attempt is, has to be
+   * able to ask when that is. A change already due answers the present; an
+   * attempt still on the wire answers the end of its lease, which is when
+   * repeating it stops being the duplicate; and a time a stepped-back clock
+   * left further ahead than the policy could have written is read under the
+   * same cap a flush would apply to it.
+   */
+  get dueAt(): Date | undefined {
+    const now = this.#options.now().getTime();
+    const ceiling = now + this.#options.maxDelayMs;
+    let earliest: number | undefined;
+    for (const operation of this.#operations) {
+      // Nothing is coming for an accepted or a parked row.
+      if (operation.state === "done" || operation.state === "failed") continue;
+      const due = this.#dueTime(operation, now, ceiling);
+      if (earliest === undefined || due < earliest) earliest = due;
+    }
+    return earliest === undefined ? undefined : new Date(earliest);
+  }
+
+  /** When one outstanding row would next be attempted, never before the present. */
+  #dueTime(operation: Operation, now: number, ceiling: number): number {
+    if (operation.state === "in-flight") {
+      const startedAt = operation.startedAt ? Date.parse(operation.startedAt) : NaN;
+      // A lease nobody can read is reclaimed on sight, so the row is due now.
+      if (Number.isNaN(startedAt)) return now;
+      return Math.max(now, Math.min(startedAt, now) + this.#options.leaseMs);
+    }
+    const waiting = operation.nextAttemptAt ? Date.parse(operation.nextAttemptAt) : NaN;
+    if (Number.isNaN(waiting)) return now;
+    return Math.max(now, Math.min(waiting, ceiling));
+  }
+
+  /**
    * Hear about every change to the rows, so a screen can show them.
    *
    * Nothing else announces itself: a row goes on the wire, an outcome is
