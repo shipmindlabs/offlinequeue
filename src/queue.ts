@@ -520,6 +520,36 @@ export class OfflineQueue {
   }
 
   /**
+   * Put every parked change back in the queue — or every one parked for one
+   * reason — and answer how many moved.
+   *
+   * The reason is the point of taking one: a connection that came back is a
+   * reason to try every exhausted change again, and no reason at all to send
+   * what the server refused a second time. The two are two buttons on the same
+   * screen. Each row moves exactly as `retry(id)` moves it, under the key it
+   * already carries, so nothing here is a way for a change the server did
+   * receive to be applied twice.
+   *
+   * However many rows move, the device is written once and the listeners are
+   * told once; a call that matched nothing writes nothing.
+   */
+  async retryAll(reason?: ParkedReason): Promise<number> {
+    await this.load();
+    const parked = this.#parked(reason);
+    for (const operation of parked) {
+      this.#replace(operation.id, {
+        state: "pending",
+        attempts: 0,
+        parkedReason: undefined,
+        nextAttemptAt: undefined,
+        startedAt: undefined,
+      });
+    }
+    if (parked.length > 0) await this.#persist();
+    return parked.length;
+  }
+
+  /**
    * Amend a rejected change: the same row, a new payload, a new key.
    *
    * The key is new because a key names one exact request. A server that
@@ -568,6 +598,34 @@ export class OfflineQueue {
       this.#revision++;
     }
     await this.#persist();
+  }
+
+  /**
+   * Drop every parked change — or every one parked for one reason — and answer
+   * how many went.
+   *
+   * The "clear the list" to `discard(id)`'s one row, and like it a way out only
+   * for a change that stopped: nothing pending, in flight or accepted is
+   * removed by it. One write and one notification however many rows go, and
+   * neither when none matched.
+   */
+  async discardAll(reason?: ParkedReason): Promise<number> {
+    await this.load();
+    const dropped = this.#parked(reason);
+    if (dropped.length === 0) return 0;
+    const going = new Set(dropped.map((operation) => operation.id));
+    this.#operations = this.#operations.filter((operation) => !going.has(operation.id));
+    this.#revision++;
+    await this.#persist();
+    return dropped.length;
+  }
+
+  /** The parked rows: all of them, or those that stopped for one reason. */
+  #parked(reason?: ParkedReason): Operation[] {
+    return this.#operations.filter(
+      (operation) =>
+        operation.state === "failed" && (reason === undefined || operation.parkedReason === reason),
+    );
   }
 
   /** Forget accepted operations. Nothing else is removed. */
