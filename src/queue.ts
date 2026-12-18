@@ -73,7 +73,16 @@ export type Outcome =
    */
   | { readonly result: "rejected"; readonly reason: string }
   /** The attempt failed for a reason that may pass: offline, timeout, 5xx. */
-  | { readonly result: "retry"; readonly reason: string };
+  | {
+      readonly result: "retry";
+      readonly reason: string;
+      /**
+       * The earliest the server will take this request again, when it said so —
+       * a `Retry-After` on a 429, a deploy window on a 503. A floor under the
+       * backoff rather than a replacement for it, and capped by `maxDelayMs`.
+       */
+      readonly retryAfterMs?: number;
+    };
 
 export type Send = (operation: Operation) => Promise<Outcome>;
 
@@ -729,17 +738,43 @@ export class OfflineQueue {
         continue;
       }
 
+      const delay = this.#retryDelay(outcome.retryAfterMs, attempts);
       this.#replace(operation.id, {
         state: "pending",
         attempts,
         lastError: outcome.reason,
-        nextAttemptAt: new Date(now.getTime() + this.delayFor(attempts)).toISOString(),
+        nextAttemptAt: new Date(now.getTime() + delay).toISOString(),
         startedAt: undefined,
       });
       tally.retrying++;
       // Later changes to this entity wait, so ordering survives.
       return;
     }
+  }
+
+  /**
+   * How long a change waits when the server said when to come back.
+   *
+   * `retryAfterMs` is the earliest the server will take the request again, and
+   * asking before then spends an attempt on an answer that is already known. So
+   * it is a floor under the backoff rather than a replacement for it: the
+   * exponential keeps growing underneath, and the longer of the two is the
+   * wait. A figure beyond `maxDelayMs` waits `maxDelayMs`, which is the longest
+   * wait the app allowed and the only one a stored time is ever read under — a
+   * wait past it would not survive the next clock correction anyway. A figure
+   * that is not a wait at all leaves the backoff to answer alone.
+   *
+   * A little is added on top of the server's own figure for the reason the
+   * backoff carries jitter at all: every phone told the same number would
+   * otherwise come back at the same instant.
+   */
+  #retryDelay(retryAfterMs: number | undefined, attempts: number): number {
+    const backoff = this.delayFor(attempts);
+    if (retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs < 0) {
+      return backoff;
+    }
+    const spread = Math.round(retryAfterMs + this.#options.baseDelayMs * this.#options.random());
+    return Math.min(Math.max(spread, backoff), this.#options.maxDelayMs);
   }
 
   #park(operation: Operation, reason: ParkedReason, error: string): void {
