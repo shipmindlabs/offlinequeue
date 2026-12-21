@@ -27,6 +27,20 @@ export type OperationState = "pending" | "in-flight" | "failed" | "done";
  */
 export type ParkedReason = "rejected" | "exhausted";
 
+/**
+ * The six states a screen tells apart: `state` with its two splits made. A
+ * change waiting on a backoff is stored as `pending` like one that is due, and
+ * a refused change is stored as `failed` like one that ran out of attempts —
+ * and neither pair reads the same to a person.
+ */
+export type ChangeStatus =
+  | "pending"
+  | "waiting"
+  | "in-flight"
+  | "rejected"
+  | "exhausted"
+  | "done";
+
 export type Operation<T = unknown> = {
   readonly id: string;
   /** What kind of change this is. The caller's vocabulary, not this library's. */
@@ -230,6 +244,55 @@ export class OfflineQueue {
    */
   get failed(): readonly Operation[] {
     return this.#operations.filter((o) => o.state === "failed");
+  }
+
+  /**
+   * Which of the six states a row is in.
+   *
+   * Two of the four stored values split: a change waiting on a backoff is
+   * stored as `pending` like one that is due, and a refused change is stored as
+   * `failed` like one that ran out of attempts. A screen needs the splits —
+   * different words, different buttons — and arriving at them means comparing a
+   * stored time against the clock, which is the queue's rule rather than
+   * something every screen should repeat.
+   *
+   * A row in flight reads as in flight whether or not its lease has run out,
+   * because what returns it to pending is `load` or `recover` rather than a
+   * screen looking at it. A parked row that does not say why it stopped reads
+   * as `rejected`: the one a person can act on, and the one `amend` accepts.
+   */
+  statusOf(operation: Operation): ChangeStatus {
+    return this.#statusAt(operation, this.#options.now().getTime());
+  }
+
+  /**
+   * How many rows are in each of the six states — a badge, a spinner and a
+   * "did not sync" count in one read, against one reading of the clock.
+   */
+  get counts(): Record<ChangeStatus, number> {
+    const now = this.#options.now().getTime();
+    const counts: Record<ChangeStatus, number> = {
+      pending: 0,
+      waiting: 0,
+      "in-flight": 0,
+      rejected: 0,
+      exhausted: 0,
+      done: 0,
+    };
+    for (const operation of this.#operations) counts[this.#statusAt(operation, now)]++;
+    return counts;
+  }
+
+  #statusAt(operation: Operation, now: number): ChangeStatus {
+    if (operation.state === "done") return "done";
+    if (operation.state === "failed") {
+      return operation.parkedReason === "exhausted" ? "exhausted" : "rejected";
+    }
+    if (operation.state === "in-flight") return "in-flight";
+    const waiting = operation.nextAttemptAt ? Date.parse(operation.nextAttemptAt) : NaN;
+    // A stored time nobody can read is no reason to hold a row back, and a
+    // flush attempts it too.
+    return waiting > now ? "waiting" : "pending";
   }
 
   /**
