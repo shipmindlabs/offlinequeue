@@ -60,6 +60,10 @@ const queue = new OfflineQueue({
       body: JSON.stringify(operation.payload),
     });
     if (response.ok) return { result: "done" };
+    if (response.status === 429 || response.status === 503) {
+      const seconds = Number(response.headers.get("Retry-After") ?? NaN);
+      return { result: "retry", reason: "server is busy", retryAfterMs: seconds * 1000 };
+    }
     if (response.status >= 400 && response.status < 500) {
       return { result: "rejected", reason: await response.text() };
     }
@@ -77,6 +81,12 @@ await queue.flush();
 The three outcomes are the whole contract. `done` and `retry` are obvious;
 **`rejected` is the one that matters** — it means the server will never accept
 this, so retrying is pointless and blocking the queue behind it helps nobody.
+
+A `retry` may carry `retryAfterMs`, the earliest the server said it will take the
+request again. It is a floor under the backoff rather than a replacement for it:
+the longer of the two is the wait, and `maxDelayMs` is still the longest wait
+there is. A figure that is not a wait — `NaN` from a missing header, a negative
+number — leaves the backoff to answer alone.
 
 `load` reclaims abandoned attempts on the way in, and `recover` does the same
 thing on demand; both are safe to call again, since a reclaim changes nothing
@@ -123,6 +133,10 @@ change and an exhausted one need different buttons.
 | rejected | `failed`, `parkedReason: "rejected"` | the server will never accept it; a person decides |
 | exhausted | `failed`, `parkedReason: "exhausted"` | out of `maxAttempts`; a better network may be all it needs |
 | done | `done` | accepted, and kept until `prune()` |
+
+`queue.statusOf(operation)` answers with the name in the first column, so a
+screen never compares a stored time against the clock itself, and `queue.counts`
+is how many rows are in each of the six.
 
 `queue.outstanding` is the five that are not `done`, which is what a "pending
 changes" badge counts. `queue.failed` is the two parked ones.
@@ -174,7 +188,8 @@ and `parkedReason` cleared, under the original idempotency key.
 is the one transition that changes the key, because a different payload is a
 different request. An exhausted row cannot be amended: its request may have been
 applied, and a new key would be how it is applied twice. `discard(id)` is the
-other way out. Nothing else moves a parked row — and nothing moves a `done` one,
+other way out, and `retryAll` and `discardAll` make the same two moves for many
+rows at once. Nothing else moves a parked row — and nothing moves a `done` one,
 whose only remaining event is `prune()`.
 
 **A cancelled flush moves nothing** beyond the attempt already on the wire,
@@ -260,6 +275,18 @@ key is exactly how it would be applied a second time — `amend` throws rather
 than do that quietly. `retry(id)`, under the key the server can recognise, is
 the move for that one.
 
+The other two have a form for the whole lane, and each takes a reason, because a
+connection that came back is worth another run for what was exhausted and changes
+nothing for what was refused:
+
+```ts
+await queue.retryAll("exhausted");
+await queue.discardAll("rejected");
+```
+
+Without a reason they take every parked row. Both answer how many rows moved, and
+write to the device once however many that is, or not at all when it is none.
+
 ## In order, but not one at a time
 
 Two changes to the same thing have to arrive in the order the user made them: a
@@ -312,6 +339,12 @@ fires, or it fires late in a batch at a moment nobody chose. So a backoff is a
 stored time rather than a pending callback, and it is read by the next flush —
 which the platform asks for, on reconnect or on foreground.
 
+`queue.dueAt` is when that next flush would have something to try, for an app
+that wants to ask the platform for a wake-up or show a countdown. It is the
+present for a change already due, the end of the backoff for one that is waiting,
+the end of the lease for one on the wire, and `undefined` when every row is
+accepted or parked.
+
 Losing the connection cancels the flush in progress, rather than letting it walk
 the rest of the queue spending an attempt per change on requests that cannot
 arrive. The attempt already on the wire is finished and its outcome recorded,
@@ -334,6 +367,28 @@ await queue.flush({ signal: controller.signal });
 
 An `AbortSignal` fits, and so does anything else with an `aborted` boolean.
 `queue.cancel()` does the same to the flush the queue started itself.
+
+## Telling the screen
+
+Rows move while the screen showing them does nothing, so `subscribe` calls a
+listener with the rows as they stand after each change, and returns the way to
+stop:
+
+```ts
+const unsubscribe = queue.subscribe((operations) => {
+  renderList(operations);
+  renderBadge(queue.outstanding.length);
+});
+```
+
+A flush that moved nothing is not announced. The array is replaced rather than
+edited, so comparing identities is enough to know something changed, which is what
+`useSyncExternalStore` does with `queue.operations`. The listener runs as the
+change is recorded, before its write has landed, and one that throws neither
+fails the change nor silences the next listener.
+
+A backoff that elapses changes no row, so nobody is told: a change goes from
+waiting to pending by the clock alone, and `queue.dueAt` is when to look again.
 
 ## Storage
 
@@ -420,7 +475,7 @@ which is the exact thing this exists to prevent.
 
 | | |
 |---|---|
-| Implemented | durable enqueue, device-generated idempotency keys that dedupe on enqueue and stay stable across restarts and retries, AsyncStorage / MMKV / in-memory adapters behind one interface, a failed read that travels rather than being taken for an empty queue, a stored value that is not a queue read as an empty one, kept aside under `${key}.quarantine` and reported through `onQuarantine`, a quarantine slot that is already occupied ending the load rather than being written over, exponential backoff with per-item jitter and a ceiling, in-flight leases with idempotent recovery of abandoned attempts, stored times ahead of the present corrected when the device clock steps back, an attempt limit, parking that keeps the last error and why it stopped, requeueing or discarding a parked change, amending a rejected change with a new payload under a fresh key, ordering per entity with unrelated entities flushed concurrently under a limit, flushing on connectivity events with cancellation and no timers, prune |
+| Implemented | durable enqueue, device-generated idempotency keys that dedupe on enqueue and stay stable across restarts and retries, AsyncStorage / MMKV / in-memory adapters behind one interface, a failed read that travels rather than being taken for an empty queue, a stored value that is not a queue read as an empty one, kept aside under `${key}.quarantine` and reported through `onQuarantine`, a quarantine slot that is already occupied ending the load rather than being written over, exponential backoff with per-item jitter and a ceiling, a server-told retry delay as a floor under that backoff, in-flight leases with idempotent recovery of abandoned attempts, stored times ahead of the present corrected when the device clock steps back, an attempt limit, parking that keeps the last error and why it stopped, requeueing or discarding a parked change, or all of them by reason, amending a rejected change with a new payload under a fresh key, ordering per entity with unrelated entities flushed concurrently under a limit, flushing on connectivity events with cancellation and no timers, the time the next attempt is due, change notifications for a screen, the six states and their counts read off the queue, prune |
 | Not yet | a conflict-resolution hook for `409`, batching several operations into one request, a React hook wrapping `start`, encryption at rest |
 
 ## Development
